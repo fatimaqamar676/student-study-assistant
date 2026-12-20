@@ -1,125 +1,91 @@
+import io
 import os
-import tempfile
-import ollama
 import streamlit as st
 from pypdf import PdfReader
-from faster_whisper import WhisperModel
+import speech_recognition as sr
+from google import genai
 
-st.set_page_config(page_title="Student Study Assistant", page_icon="📚", layout="wide")
+st.set_page_config(page_title="AI Student Study Assistant", page_icon="🎓", layout="wide")
+
+api_key = st.secrets.get("GEMINI_API_KEY", os.getenv("GEMINI_API_KEY", ""))
+if not api_key:
+    st.error("GEMINI_API_KEY missing hai. Streamlit Cloud > Settings > Secrets mein add karein.")
+    st.stop()
+
+client = genai.Client(api_key=api_key)
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
-if "pdf_context" not in st.session_state:
-    st.session_state.pdf_context = ""
-if "last_audio" not in st.session_state:
-    st.session_state.last_audio = None
+if "pdf_text" not in st.session_state:
+    st.session_state.pdf_text = ""
 
-
-@st.cache_resource
-def load_whisper():
-    return WhisperModel("base", device="cpu", compute_type="int8")
-
-
-def ask(question: str, pdf_text: str = "") -> str:
-    msgs = [
-        {
-            "role": "system",
-            "content": "You are a helpful Student Study Assistant. Explain clearly with simple examples.",
-        }
-    ]
-    if pdf_text:
-        msgs.append({
-            "role": "system",
-            "content": f"Answer using these uploaded PDF notes:\n{pdf_text}",
-        })
-    for m in st.session_state.messages:
-        msgs.append({"role": m["role"], "content": m["content"]})
-    msgs.append({"role": "user", "content": question})
-
-    res = ollama.chat(model="qwen2.5:3b", messages=msgs)
-    return res["message"]["content"]
-
-
-# --- Sidebar ---
 with st.sidebar:
-    if st.button("➕ Nayi chat", use_container_width=True):
+    st.title("🎓 Study Controls")
+    if st.button("Nayi Chat", use_container_width=True):
         st.session_state.messages = []
-        st.session_state.last_audio = None
         st.rerun()
 
-    st.markdown("### 📄 PDFs")
-    files = st.file_uploader("PDF upload karo", type=["pdf"], accept_multiple_files=True)
-    if st.button("PDFs process karo", use_container_width=True):
-        if files:
-            all_text = ""
-            for f in files:
-                reader = PdfReader(f)
-                for page in reader.pages:
-                    all_text += (page.extract_text() or "") + "\n"
-            st.session_state.pdf_context = all_text[:12000]
-            st.success("PDFs process ho gayi hain!")
-        else:
-            st.warning("Pehle PDF upload karo.")
+    uploaded_pdfs = st.file_uploader("PDF Notes Upload Karein", type=["pdf"], accept_multiple_files=True)
+    if st.button("Process PDFs", use_container_width=True) and uploaded_pdfs:
+        extracted = []
+        for pdf in uploaded_pdfs:
+            reader = PdfReader(pdf)
+            for page in reader.pages:
+                txt = page.extract_text() or ""
+                extracted.append(txt)
+        st.session_state.pdf_text = "\n".join(extracted)[:12000]
+        st.success(f"{len(uploaded_pdfs)} PDF process ho gayi!")
 
-    voice_reply = st.checkbox("🔊 Jawab bol kar sunao", value=False)
+    audio_file = st.file_uploader("Voice Question (.wav)", type=["wav"])
+    voice_prompt = ""
+    if audio_file is not None:
+        recognizer = sr.Recognizer()
+        try:
+            with sr.AudioFile(io.BytesIO(audio_file.read())) as source:
+                audio_data = recognizer.record(source)
+            voice_prompt = recognizer.recognize_google(audio_data)
+            st.info(f"Sunay gaya sawal: {voice_prompt}")
+        except Exception as e:
+            st.warning(f"Voice transcribe nahi ho saki: {e}")
 
-# --- Main Screen ---
-st.title("📚 Student Study Assistant")
+st.title("📚 AI Student Study Assistant")
+st.caption("Fatima Qamar | BSSE51F25S042")
 
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
-        st.write(msg["content"])
+        st.markdown(msg["content"])
 
-q = ""
+typed_prompt = st.chat_input("Apna study sawal poochein...")
+prompt = typed_prompt or voice_prompt
 
-import speech_recognition as sr
-
-audio = st.audio_input("Ya bol kar poocho")
-if audio is not None:
-    data = audio.getvalue()
-    if data != st.session_state.last_audio:
-        st.session_state.last_audio = data
-        tmp_path = None
-        try:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp:
-                tmp.write(data)
-                tmp_path = tmp.name
-
-            recognizer = sr.Recognizer()
-            with sr.AudioFile(tmp_path) as source:
-                audio_data = recognizer.record(source)
-
-            try:
-                q = recognizer.recognize_sphinx(audio_data).strip()
-            except Exception:
-                q = recognizer.recognize_google(audio_data).strip()
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-
-typed = st.chat_input("Apna sawal likho...")
-if typed:
-    q = typed
-
-if q:
-    st.session_state.messages.append({"role": "user", "content": q})
+if prompt:
+    st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
-        st.write(q)
+        st.markdown(prompt)
+
+    context_part = ""
+    if st.session_state.pdf_text:
+        context_part = f"\n\nPDF Notes Context:\n{st.session_state.pdf_text}\n"
+
+    history_text = "\n".join(
+        [f"{m['role'].capitalize()}: {m['content']}" for m in st.session_state.messages[-6:]]
+    )
+
+    final_prompt = (
+        "Tum aik helpful AI Student Study Assistant ho. Simple, clear aur student-friendly jawab do."
+        f"{context_part}\nConversation:\n{history_text}\nAssistant:"
+    )
 
     with st.chat_message("assistant"):
         with st.spinner("Soch raha hoon..."):
-            a = ask(q, st.session_state.pdf_context)
-            st.write(a)
-            if voice_reply:
-                try:
-                    import pyttsx3
-                    engine = pyttsx3.init()
-                    engine.say(a[:500])
-                    engine.runAndWait()
-                except Exception as e:
-                    st.error(f"Voice playback error: {e}")
+            try:
+                response = client.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents=final_prompt,
+                )
+                reply = response.text or "Jawab generate nahi ho saka."
+            except Exception as e:
+                reply = f"API Error: {e}"
+        st.markdown(reply)
 
-    st.session_state.messages.append({"role": "assistant", "content": a})
+    st.session_state.messages.append({"role": "assistant", "content": reply})
