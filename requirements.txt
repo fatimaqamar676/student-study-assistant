@@ -1,4 +1,4 @@
 streamlit
 pypdf
 SpeechRecognition
-groq
+google-genai
